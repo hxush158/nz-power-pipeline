@@ -1,19 +1,35 @@
 # nz-power-pipeline
 
-NZ electricity market (EMI) wholesale price pipeline: download, store in Azure,
-model with dbt, and (planned) load into Snowflake and schedule with Airflow.
+Data foundation for an NZ electricity-market analysis agent. It downloads wholesale prices
+and generation from the Electricity Authority's EMI website, lands them in Azure, models
+them with dbt on Snowflake (and on DuckDB locally), and publishes a small set of mart tables
+plus a semantic layer that the ChemQ agent queries through a read-only role.
 
-Status: work in progress. Ingest, upload and the local dbt models with tests are done.
+## Status
+
+| Area | State |
+|---|---|
+| Prices: 2026-04-01 to 2026-09-30, 183 days, 246 nodes | Done (DuckDB and Snowflake) |
+| Generation: 2026-04 to 2026-09, 6 monthly files, EMI estimates in kWh | Done (DuckDB and Snowflake) |
+| Node reference data (name, island, zone, region) | Done (EMI NSP table, snapshot 2026-11-06) |
+| Infrastructure as code: Azure (Terraform) and Snowflake (Terraform) | Done |
+| Semantic layer for the agent (`semantic/nz_power_metrics.yaml`) | Version 2026-11.7, kept in sync with ChemQ |
+| Agent evaluation (golden 40 questions + holdout 20) | Questions and answers ready; final measurement in progress |
+| Deployment of the agent (Azure Container Apps) and demo | Next |
+| Scheduling (Airflow), CI (GitHub Actions), PySpark | Not started; deferred |
 
 ## Data flow
 
 ```
-EMI website -> download (Python) -> data/raw/prices/*.csv
-            -> upload (Python)   -> Azure ADLS Gen2 (raw container, monthly partitions)
-            -> dbt (DuckDB locally) -> staging -> dimensions -> fact -> marts
+EMI website -> download (Python)  -> data/raw/prices/*.csv, data/raw/generation/*.csv
+            -> upload (Python)    -> Azure ADLS Gen2 (raw container, partitioned by month)
+            -> COPY INTO          -> Snowflake RAW
+            -> dbt                -> STAGING -> CORE (dimensions, facts) -> MART
+            -> semantic layer     -> ChemQ agent (read-only role CHEMQ_REPORTER)
 ```
 
-Planned: Snowflake as the warehouse, Airflow for daily runs, GitHub Actions for CI.
+The same dbt project runs on DuckDB for fast local development and tests, and on Snowflake
+in production. Results are compared between the two engines (see "Two engines" below).
 
 ## Architecture: layers and what is exposed
 
@@ -102,26 +118,93 @@ Node name, island, zone and distribution region come from the Electricity Author
 data © Electricity Authority, https://www.emi.ea.govt.nz). Regenerate with
 `uv run python -m nzpower.node_reference` after downloading a new snapshot to `data/raw/reference/`.
 Mapping rules are specified by the tests in `tests/test_node_reference.py`; 18 transmission-grid nodes
-get island and zone from their site, and node KAW2201 has no zone in the source.
+get island and zone from their site and have no region, and node KAW2201 has neither zone nor region
+in the source (so region is NULL for 19 nodes).
+
+Generation comes from the EMI **Generation_MD** monthly files (data © Electricity Authority).
+The figures are EMI estimates of metered grid injections mapped to plants, not figures reported
+by the plants.
+
+## Semantic layer and the agent
+
+`semantic/nz_power_metrics.yaml` is the contract between this project and the ChemQ agent.
+It lists the MART views the agent may query, every metric with its column and unit, and the
+conventions and pitfalls that decide how a question is answered, for example:
+
+- New Zealand has nodal pricing and no single national price; national questions are answered
+  with the benchmark nodes OTA2201 and BEN2201.
+- An average across nodes is the plain average of the `mart_current_price` rows in scope, never
+  an average of daily averages, and is always described as unweighted with its node count.
+- Battery storage appears in the fuel column but is storage, not a fuel; it is left out of total
+  generation, generation shares and fuel rankings unless the question is about batteries.
+- There is no demand data, so demand-weighted prices cannot be answered; `weighted_avg_price`
+  is a supply-side, generation-weighted price.
+
+Every change bumps `version` and is test-first: `tests/test_semantic_layer.py` checks that every
+metric's column exists in the marts, that only MART views are exposed, and that each agreed
+convention is written down.
+
+## Infrastructure
+
+- `terraform/`: Azure resource group, ADLS Gen2 storage account, `raw` and `tfstate` containers,
+  and a monthly budget with alerts. See `terraform/README.md`.
+- `terraform/snowflake/`: database `NZ_POWER` with schemas RAW, STAGING, CORE and MART,
+  warehouse `WH_XS` (auto-suspend 60 s), a resource monitor, the roles `NZ_LOADER`,
+  `NZ_TRANSFORMER` and `NZ_REPORTER`, service users, and the storage integration for the
+  `raw/prices/` and `raw/generation/` locations.
+- `sql/snowflake/`: stage, RAW table, `COPY INTO` and verification scripts for prices (01-05) and
+  generation (06-09).
+
+Secrets are never committed: they come from environment variables, and Snowflake uses key-pair
+authentication.
 
 ## Run it
 
-Requires [uv](https://docs.astral.sh/uv/). Raw files go in `data/raw/prices/`
-(named `YYYYMMDD_final.csv` or `YYYYMMDD_interim.csv`); `data/` is not committed.
+Requires [uv](https://docs.astral.sh/uv/). `data/` is not committed.
 
 ```bash
 uv sync
-uv run dbt build --project-dir dbt --profiles-dir dbt   # build models and run all tests
-uv run pytest                                           # ingest and upload tests
+
+# 1. Download from EMI
+uv run python -m nzpower.ingest --start 2026-04-01 --end 2026-09-30 --kind final --final-grace-days 5
+uv run python -m nzpower.generation --start 2026-04 --end 2026-09
+
+# 2. Upload to Azure (needs AZURE_STORAGE_CONNECTION_STRING)
+uv run python -m nzpower.upload --dataset prices
+uv run python -m nzpower.upload --dataset generation
+
+# 3. Load into Snowflake RAW: run sql/snowflake/01-04 (prices) and 06-09 (generation) as NZ_LOADER
+
+# 4. Build and test with dbt
+uv run dbt seed  --project-dir dbt --profiles-dir dbt
+uv run dbt build --project-dir dbt --profiles-dir dbt                      # local DuckDB
+uv run dbt build --project-dir dbt --profiles-dir dbt --target snowflake   # Snowflake
+
+# 5. Python tests and lint
+uv run pytest
 uv run ruff check
 ```
 
-Run dbt from the project root: the raw file path (`raw_prices_glob` in
-`dbt/dbt_project.yml`) is relative to it.
+Run dbt from the project root: the raw file paths (`raw_prices_glob`, `raw_generation_glob` in
+`dbt/dbt_project.yml`) are relative to it. The Snowflake target reads `SNOWFLAKE_ACCOUNT`,
+`DBT_SNOWFLAKE_USER`, `DBT_SNOWFLAKE_PRIVATE_KEY_PATH` and `DBT_ENV_SECRET_SNOWFLAKE_PASSPHRASE`.
 
 ## Tests
 
-- dbt generic tests (unique, not_null, relationships, accepted_values) in the YAML files.
-- dbt unit tests with hand-made input rows: `dbt/models/marts/_unit_tests.yml`.
-- Singular SQL tests in `dbt/tests/`: reconciliation of stg and fact row counts,
-  daylight-saving day period counts (46 / 48 / 50), period boundaries in UTC.
+- **Python (pytest)**: download and upload for prices and generation, node reference mapping,
+  and the semantic layer's consistency with the dbt marts.
+- **dbt generic tests** (unique, not_null, relationships, accepted_values) in the YAML files.
+- **dbt unit tests** with hand-made input rows: `dbt/models/staging/_unit_tests.yml` and
+  `dbt/models/marts/_unit_tests.yml` (daylight-saving days, zero and empty periods, two networks
+  at one node, weighted price with zero weight).
+- **Singular SQL tests** in `dbt/tests/`: row-count reconciliation between staging and facts,
+  daylight-saving period counts (46 / 48 / 50), period boundaries in UTC, unique keys, node
+  reference coverage, and consistency between the generation marts.
+
+## Two engines
+
+DuckDB and Snowflake differ in rounding, integer division and date handling, so the portable
+macros in `dbt/macros/portable.sql` dispatch to an engine-specific version. The two builds are
+compared with fingerprints (row counts, sums and sample rows); for example `fact_generation` has
+870,466 rows and 21,818,516,933 kWh on both. `scripts/compare_daily_price.py` compares
+`mart_daily_price` row by row. Notes: `docs/snowflake_porting_notes.md`.
