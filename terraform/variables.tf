@@ -16,7 +16,9 @@ variable "location" {
 }
 
 variable "budget_amount" {
-  description = "每月预算金额（按账单币种）。"
+  description = "每月预算金额（按账单币种 NZD）。"
   type        = number
-  default     = 10
+  # 2026-11-28：演示部署期间（Container Apps + Container Registry）从 10 调到 20；
+  # 演示结束、资源销毁后改回 10。
+  default     = 20
 }
