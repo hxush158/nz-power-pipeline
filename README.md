@@ -140,6 +140,8 @@ conventions and pitfalls that decide how a question is answered, for example:
 - There is no demand data, so demand-weighted prices cannot be answered; `weighted_avg_price`
   is a supply-side, generation-weighted price.
 
+Each entry is written for two readers: `conventions` and each metric's `definition` and `notes` are plain business language that the agent may cite to the person asking, while `query_rules` and each metric's `query_notes` tell the model which views, columns and algorithms to use and are never shown. A test rejects view, table and column names, and SQL, in the user-facing text.
+
 Every change bumps `version` and is test-first: `tests/test_semantic_layer.py` checks that every
 metric's column exists in the marts, that only MART views are exposed, and that each agreed
 convention is written down.
